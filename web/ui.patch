@@ -1,0 +1,328 @@
+diff --git a/index.html b/index.html
+index 5ed2bfc..d78b1b2 100644
+--- a/index.html
++++ b/index.html
+@@ -5,13 +5,7 @@
+     <link rel="icon" type="image/svg+xml" href="/slicer/favicon.svg?v=sliced" />
+     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+     <meta name="theme-color" content="#0a0a0a" />
+-    <link rel="preconnect" href="https://fonts.googleapis.com" />
+-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+-    <link
+-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+-      rel="stylesheet"
+-    />
+-    <title>CubbyCAD — Slicer</title>
++    <title>OrcaSlicer Web · CubbySlicer</title>
+   </head>
+   <body>
+     <div id="app" class="isolate"></div>
+diff --git a/scripts/dev/build-profile-bundles.mjs b/scripts/dev/build-profile-bundles.mjs
+index 444ef11..1b1fbf6 100644
+--- a/scripts/dev/build-profile-bundles.mjs
++++ b/scripts/dev/build-profile-bundles.mjs
+@@ -32,7 +32,7 @@ for (const id of ids) {
+       if (!e || typeof e.sub_path !== 'string' || e.sub_path in bundle) continue;
+       const f = join(dir, id, e.sub_path);
+       if (!existsSync(f)) continue;
+-      try { bundle[e.sub_path] = JSON.parse(readFileSync(f, 'utf8')); } catch { console.warn(`skip invalid ${f}`); }
++      try { bundle[e.sub_path] = JSON.parse(readFileSync(f, 'utf8').trimStart()); } catch { console.warn(`skip invalid ${f}`); }
+     }
+   }
+   // Orca 2.5 `include` templates are looked up in the same vendor and list only
+diff --git a/src/App.vue b/src/App.vue
+index 57b0a4c..61defc5 100644
+--- a/src/App.vue
++++ b/src/App.vue
+@@ -30,10 +30,7 @@ import { layersUi } from './layers/store';
+ import PrintHostDialogs from './printhost/PrintHostDialogs.vue';
+ import BridgeDialogs from './bridge/BridgeDialogs.vue';
+ import DialogsHost from './dialogs/DialogsHost.vue';
+-import CloudDialog from './cloud/CloudDialog.vue';
+ import LocalFolderDialog from './localfs/LocalFolderDialog.vue';
+-import { cloudSaveAsDialog, openCloudDeepLink } from './cloud/commands';
+-import { cloudDialog } from './cloud/store';
+ import CommandPalette from './app/shell/CommandPalette.vue';
+ import AnchoredMenu from './app/shell/AnchoredMenu.vue';
+ import SidebarResizer from './app/shell/SidebarResizer.vue';
+@@ -162,21 +159,13 @@ watch(activeEngine, (e) => { document.documentElement.dataset.engine = e; }, { i
+ let stopHandoff: (() => void) | null = null;
+ onMounted(async () => {
+   const q = new URLSearchParams(location.search);
+-  const cloudLink = q.has('workspace') && q.has('path');
+-  const handoff = q.has('model') || q.has('handoff') || !!window.opener || cloudLink;
++  const handoff = q.has('model') || q.has('handoff') || !!window.opener;
+   if (!handoff) {
+     const n = await restoreAutosave();
+     if (n) toast.info(`Restored your last plate (${n} object${n > 1 ? 's' : ''}).`);
+   }
+   enableAutosave();
+   stopHandoff = startHandoff();
+-  // ?workspace=&path= opens a CubbyCAD file; ?cloud=open|save reopens the files dialog after SSO sign-in.
+-  if (cloudLink) void openCloudDeepLink();
+-  const back = q.get('cloud');
+-  if (back === 'open' || back === 'save') {
+-    const u = new URL(location.href); u.searchParams.delete('cloud'); history.replaceState(history.state, '', u);
+-    if (back === 'open') cloudDialog.value = { mode: 'open' }; else cloudSaveAsDialog();
+-  }
+ });
+ onBeforeUnmount(() => stopHandoff?.());
+ </script>
+@@ -252,7 +241,6 @@ onBeforeUnmount(() => stopHandoff?.());
+       <PrintHostDialogs />
+       <BridgeDialogs />
+       <DialogsHost />
+-      <CloudDialog />
+       <LocalFolderDialog />
+       <CommandPalette />
+       <DropOverlay />
+diff --git a/src/app/SliceBar.vue b/src/app/SliceBar.vue
+index ac9d7fd..4c24091 100644
+--- a/src/app/SliceBar.vue
++++ b/src/app/SliceBar.vue
+@@ -128,7 +128,8 @@ const exportKbds = computed(() => bindingTokensOf('slice.export-gcode'));
+ const total = (xs: number[] | undefined) => (xs ?? []).reduce((a, b) => a + (Number.isFinite(b) ? b : 0), 0);
+ function fmtTime(s: number): string {
+   if (!Number.isFinite(s) || s <= 0) return '—';
+-  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = Math.round(s % 60);
++  const seconds = Math.round(s);
++  const h = Math.floor(seconds / 3600), m = Math.floor((seconds % 3600) / 60), sec = seconds % 60;
+   return h ? `${h}h ${m}m` : m ? `${m}m ${sec}s` : `${sec}s`;
+ }
+ </script>
+diff --git a/src/app/actions/buildActions.ts b/src/app/actions/buildActions.ts
+index 129991e..2f90fa2 100644
+--- a/src/app/actions/buildActions.ts
++++ b/src/app/actions/buildActions.ts
+@@ -6,7 +6,6 @@
+  */
+ import type { Action } from './types';
+ import { fileActions } from './families/file';
+-import { cloudActions } from './families/cloud';
+ import { localFileActions } from './families/local';
+ import { sliceActions } from './families/slice';
+ import { editActions } from './families/edit';
+@@ -32,7 +31,6 @@ export function buildActions(): Action[] {
+   return [
+     ...toolKeyActions(),
+     ...fileActions(),
+-    ...cloudActions(),
+     ...localFileActions(),
+     ...sliceActions(),
+     // Before edit: Esc closes an open paint tool before clearing the selection.
+diff --git a/src/app/actions/layouts/menus.ts b/src/app/actions/layouts/menus.ts
+index cf936ba..b4c5814 100644
+--- a/src/app/actions/layouts/menus.ts
++++ b/src/app/actions/layouts/menus.ts
+@@ -20,8 +20,7 @@ const ADD_SUBMENUS = SUB_TYPES.map(([type, label, icon]) => ({ label, icon, chil
+ export const FILE_MENU: MenuLayout = {
+   groups: [
+     ['file.new', 'file.open', 'file.save', 'file.save-as'],
+-    [{ label: 'Local folders', icon: 'i-lucide-folder-tree', children: ['local.folders', 'local.save-folder', 'local.export-gcode', 'local.export-3mf'] },
+-      { label: 'CubbyCAD', icon: 'i-lucide-cloud', children: ['cloud.open', 'cloud.save', 'cloud.save-as', 'cloud.export-gcode', 'cloud.export-3mf', 'cloud.copy-link'] }],
++    [{ label: 'Local folders', icon: 'i-lucide-folder-tree', children: ['local.folders', 'local.save-folder', 'local.export-gcode', 'local.export-3mf'] }],
+     ['file.import'],
+     ['export.plate-3mf', 'export.plate-stl', 'export.selection-stl', 'export.cubby', 'slice.export-sliced-file', 'slice.export-all-sliced-file', 'slice.export-gcode', 'slice.export-all-gcode'],
+     ['presets.export-bundle'],
+diff --git a/src/app/preferences.ts b/src/app/preferences.ts
+index e9e2d0a..6f7c306 100644
+--- a/src/app/preferences.ts
++++ b/src/app/preferences.ts
+@@ -56,7 +56,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
+   autoFlush: 'all',
+   keyboardHints: true,
+   askPrimitiveSize: true,
+-  designTab: true,
++  designTab: false,
+   designCommitMode: 'assembly',
+   designConnectorFace: true,
+   speedDial: true,
+@@ -72,7 +72,7 @@ export function sanitizePreferences(raw: unknown): Preferences {
+   // An engine this build doesn't have maps to the default engine.
+   if (r.defaultEngine === 'last') out.defaultEngine = 'last';
+   else { const e = toEngineId(r.defaultEngine); if (e) out.defaultEngine = e; }
+-  for (const k of ['zoomToCursor', 'reverseZoom', 'orbitAroundCursor', 'swapPanRotate', 'autoArrangeImport', 'keyboardHints', 'askPrimitiveSize', 'designTab', 'designConnectorFace', 'speedDial'] as const) {
++  for (const k of ['zoomToCursor', 'reverseZoom', 'orbitAroundCursor', 'swapPanRotate', 'autoArrangeImport', 'keyboardHints', 'askPrimitiveSize', 'designConnectorFace', 'speedDial'] as const) {
+     if (typeof r[k] === 'boolean') out[k] = r[k] as boolean;
+   }
+   if (typeof r.orbitSpeed === 'number' && Number.isFinite(r.orbitSpeed)) out.orbitSpeed = Math.min(5, Math.max(0.1, r.orbitSpeed));
+diff --git a/src/app/shell/ShellDialogs.vue b/src/app/shell/ShellDialogs.vue
+index 126b7e1..4a06e11 100644
+--- a/src/app/shell/ShellDialogs.vue
++++ b/src/app/shell/ShellDialogs.vue
+@@ -131,19 +131,19 @@ const version = (import.meta.env.VITE_APP_VERSION as string | undefined) || '';
+     </div>
+   </AppDialog>
+ 
+-  <AppDialog v-model:open="dialogs.about" title="CubbySlicer source and licence" size="lg">
++  <AppDialog v-model:open="dialogs.about" title="OrcaSlicer Web · Source and licence" size="lg">
+     <div class="about text-sm">
+       <p>
+-        CubbySlicer is free software under the GNU Affero General Public License v3.0 or later.
++        This unofficial build uses the CubbySlicer interface and runs OrcaSlicer locally in WebAssembly. Both are free software under the GNU Affero General Public License v3.0 or later.
+         Because it runs over a network, you are entitled to its complete corresponding source.
+       </p>
+       <p v-if="sourceUrl">Source for this build: <ULink :href="sourceUrl" target="_blank" rel="noopener" class="text-info">{{ sourceUrl }}</ULink></p>
+       <p v-else>Source for this build is available from the operator of this site on request.</p>
+-      <h3>Bundled slicing engines (AGPL-3.0)</h3>
++      <h3>Projects (AGPL-3.0)</h3>
+       <ul>
+-        <li><ULink href="https://github.com/SoftFever/OrcaSlicer" target="_blank" rel="noopener" class="text-info">OrcaSlicer</ULink></li>
+-        <li><ULink href="https://github.com/oozebot/preFlight" target="_blank" rel="noopener" class="text-info">preFlight</ULink>, derived from
+-          <ULink href="https://github.com/prusa3d/PrusaSlicer" target="_blank" rel="noopener" class="text-info">PrusaSlicer</ULink></li>
++        <li><ULink href="https://github.com/OrcaSlicer/OrcaSlicer" target="_blank" rel="noopener" class="text-info">OrcaSlicer</ULink></li>
++        <li><ULink href="https://github.com/JoshTheDerf/orcaslicer-wasm" target="_blank" rel="noopener" class="text-info">OrcaSlicer WASM bridge</ULink></li>
++        <li><ULink href="https://github.com/JoshTheDerf/cubbyslicer" target="_blank" rel="noopener" class="text-info">CubbySlicer</ULink></li>
+       </ul>
+       <p v-if="version" class="about__meta">Version {{ version }}</p>
+     </div>
+diff --git a/src/app/shell/TopBar.vue b/src/app/shell/TopBar.vue
+index dab43be..d10cf37 100644
+--- a/src/app/shell/TopBar.vue
++++ b/src/app/shell/TopBar.vue
+@@ -65,9 +65,9 @@ function onName(e: Event) {
+         <UButton :icon="sidebarOpen() ? 'i-lucide-panel-left-close' : 'i-lucide-panel-left-open'" color="neutral" variant="ghost" size="sm"
+                  :aria-label="sidebarOpen() ? 'Hide sidebar' : 'Show sidebar'" :aria-pressed="sidebarOpen()" @click="run('view.panel.sidebar')" />
+       </UTooltip>
+-      <div v-if="!phone" class="brand" aria-label="CubbySlicer">
++      <div v-if="!phone" class="brand" title="OrcaSlicer Web · CubbySlicer frontend (unofficial)">
+         <BrandMark class="brand__mark" />
+-        <span class="brand__name">CubbySlicer</span>
++        <span class="brand__name">OrcaSlicer Web</span>
+       </div>
+       <MenuBar :collapsed="compact" />
+       <USeparator v-if="!phone" orientation="vertical" class="h-5 mx-1" />
+diff --git a/src/dialogs/PreferencesDialog.vue b/src/dialogs/PreferencesDialog.vue
+index 863f7c6..88412c9 100644
+--- a/src/dialogs/PreferencesDialog.vue
++++ b/src/dialogs/PreferencesDialog.vue
+@@ -43,7 +43,6 @@ const SECTIONS: Array<{ id: string; title: string; rows: Row[] }> = [
+     { key: 'autoFlush', label: 'Auto flush after changing…', help: 'Re-calculate flushing volumes when these change.', kind: 'select',
+       items: [{ value: 'all', label: 'Filaments or colours' }, { value: 'color', label: 'Colours only' }, { value: 'off', label: 'Disabled' }] },
+     { key: 'askPrimitiveSize', label: 'Show options when adding a primitive', help: 'Adding a box, cylinder, sphere or slab part asks for its size first.', kind: 'switch' },
+-    { key: 'designTab', label: 'CAD feature (experimental)', help: 'Show the Design tab, where models from OrcaSlicer 2.5’s Design tab can be edited parametrically. Still under development.', kind: 'switch' },
+     // Orca shows it only while the CAD feature is on.
+     { key: 'designConnectorFace', label: 'Draw mate connectors as a face', kind: 'switch', show: () => preferences.designTab,
+       help: 'In the Design tab, draw a coordinate system (mate connector) as a small face instead of the conventional disc with a roll quadrant. A face shows its orientation at a glance. Turn this off for the conventional CAD representation.' },
+@@ -69,7 +68,7 @@ const cores = Math.max(1, navigator.hardwareConcurrency || 1);
+ const threads = ref(engineThreadsPref());
+ watch(threads, (n) => setEngineThreadsPref(n));
+ const threadItems = computed<Item[]>(() => {
+-  const out: Item[] = [{ value: 0, label: `Automatic (${Math.min(16, cores)})` }, { value: 1, label: 'Single-threaded' }];
++  const out: Item[] = [{ value: 0, label: `Automatic (${Math.min(16, cores)})` }];
+   for (const n of [2, 4, 6, 8, 12, 16]) if (n < cores || n === threads.value) out.push({ value: n, label: `${n} threads` });
+   return out;
+ });
+diff --git a/src/engine/capabilities.ts b/src/engine/capabilities.ts
+index 20cb03c..e1b7eed 100644
+--- a/src/engine/capabilities.ts
++++ b/src/engine/capabilities.ts
+@@ -52,7 +52,7 @@ export const ENGINE_CAPS: Readonly<Record<EngineId, EngineCaps>> = {
+ };
+ 
+ /** Engines in menu order. */
+-export const ENGINES = Object.keys(ENGINE_CAPS) as EngineId[];
++export const ENGINES = ['orca'] as EngineId[];
+ 
+ export function engineCaps(e: EngineId): EngineCaps { return ENGINE_CAPS[e]; }
+ 
+@@ -69,7 +69,7 @@ export const DEFAULT_ENGINE: EngineId = 'orca';
+  */
+ export function toEngineId(v: unknown): EngineId | null {
+   if (typeof v !== 'string' || !v) return null;
+-  return v in ENGINE_CAPS ? (v as EngineId) : DEFAULT_ENGINE;
++  return ENGINES.includes(v as EngineId) ? (v as EngineId) : DEFAULT_ENGINE;
+ }
+ 
+ /**
+diff --git a/src/engine/client.ts b/src/engine/client.ts
+index 8ed2e4f..9e139e2 100644
+--- a/src/engine/client.ts
++++ b/src/engine/client.ts
+@@ -38,7 +38,7 @@ const THREADS_KEY = 'cubby-slicer:engine-threads';
+ /** Engine thread preference (localStorage `cubby-slicer:engine-threads`): 0 = auto, 1 = single-threaded, N = N threads. */
+ export function engineThreadsPref(): number {
+   const n = Number(readString(THREADS_KEY));
+-  return Number.isFinite(n) && n >= 0 ? Math.min(64, Math.floor(n)) : 0;
++  return Number.isFinite(n) && n >= 2 ? Math.min(16, Math.floor(n)) : 0;
+ }
+ /** Set the thread preference (Preferences); idle engines restart so the next slice uses it. */
+ export function setEngineThreadsPref(n: number): void {
+diff --git a/src/engine/worker/runtime.ts b/src/engine/worker/runtime.ts
+index e173ea1..4927d25 100644
+--- a/src/engine/worker/runtime.ts
++++ b/src/engine/worker/runtime.ts
+@@ -1,11 +1,7 @@
+ /**
+  * Engine instances for the worker.
+  *
+- * Two builds of an engine may be deployed:
+- *  - single-threaded (`<base>slicer.*`) — always available;
+- *  - multi-threaded (`<base>mt/slicer.*`, Emscripten pthreads + oneTBB) — used
+- *    when the page is cross-origin isolated (SharedArrayBuffer available) and
+- *    the artifacts load; otherwise we fall back to the single-threaded build.
++ * This standalone build ships the threaded module only.
+  *
+  * Memory-safety rules followed here:
+  *  - `slicer.wasm` is compiled ONCE (WebAssembly.Module).
+@@ -91,24 +87,14 @@ async function loadArtifactsFrom(dir: string, mt: boolean): Promise<Artifacts> {
+   return { mt, dir, factory, wasm, data: dataBuf };
+ }
+ 
+-function useSingleThreaded(reason: string): Promise<Artifacts> {
+-  console.info(`[${rt.engine}] engine: single-threaded (${reason})`);
+-  artifactsP = loadArtifactsFrom(rt.base, false);
+-  artifactsP.catch(() => { artifactsP = null; });
+-  return artifactsP;
+-}
+-
+ export async function loadArtifacts(): Promise<Artifacts> {
+-  if (artifactsP) return artifactsP;
+   if (!mtSupported()) {
+-    const reason = !engineCaps(rt.engine).multiThreaded ? 'no multi-threaded build'
+-      : rt.mtDisabled || 'page is not cross-origin isolated';
+-    return useSingleThreaded(reason);
++    throw new Error(rt.mtDisabled || 'OrcaSlicer requires WebAssembly threads. Open the isolated page on localhost or HTTPS.');
++  }
++  if (!artifactsP) {
++    artifactsP = loadArtifactsFrom(rt.base, true);
++    artifactsP.catch(() => { artifactsP = null; });
+   }
+-  artifactsP = loadArtifactsFrom(`${rt.base}mt/`, true).catch((e: unknown) => {
+-    console.warn(`[${rt.engine}] multi-threaded engine unavailable:`, e);
+-    return useSingleThreaded('multi-threaded artifacts failed to load');
+-  });
+   return artifactsP;
+ }
+ 
+@@ -189,16 +175,7 @@ async function mtModule(art: Artifacts): Promise<EngineModule> {
+  */
+ export async function moduleFor(onProgress?: (pct: number, msg: string) => void): Promise<{ mod: EngineModule; shared: boolean }> {
+   const art = await loadArtifacts();
+-  if (art.mt) {
+-    try {
+-      return { mod: await mtModule(art), shared: true };
+-    } catch (e) {
+-      // e.g. the browser can't reserve a 4 GB shared heap, or Workers are blocked.
+-      console.warn(`[${rt.engine}] multi-threaded engine failed to start:`, e);
+-      const st = await useSingleThreaded('multi-threaded engine failed to start');
+-      return { mod: await instantiate(st, onProgress), shared: false };
+-    }
+-  }
++  if (art.mt) return { mod: await mtModule(art), shared: true };
+   return { mod: await instantiate(art, onProgress), shared: false };
+ }
+ 
+diff --git a/src/settings/SettingsPanel.vue b/src/settings/SettingsPanel.vue
+index ae2c01a..7a8fa00 100644
+--- a/src/settings/SettingsPanel.vue
++++ b/src/settings/SettingsPanel.vue
+@@ -158,7 +158,7 @@ const schemaNote = computed(() => {
+                    :variant="activeEngine === e ? 'soft' : 'outline'" :color="activeEngine === e ? 'primary' : 'neutral'" :title="engineTitle(e)"
+                    @click="setActiveEngine(e)">
+             <span class="sp__led" :class="{ ok: engineInfo[e].available === true, bad: engineInfo[e].available === false }" />
+-            <span class="whitespace-nowrap">{{ ENGINE_LABELS[e] }}</span>
++            <span class="whitespace-nowrap">{{ engineTitle(e) }} · WebAssembly</span>
+           </UButton>
+         </UFieldGroup>
+         <PresetRow :presets="p" kind="printer" :items="printerItems" group-by="vendor" editable

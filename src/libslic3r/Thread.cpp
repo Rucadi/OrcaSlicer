@@ -224,6 +224,10 @@ bool is_main_thread_active()
 // Also it sets locale of the worker threads to "C" for the G-code generator to produce "." as a decimal separator.
 void name_tbb_thread_pool_threads_set_locale()
 {
+#ifndef __EMSCRIPTEN__
+    // Wasm workers already use the C locale. The browser's pthread pool can
+    // be smaller than TBB's hardware concurrency, so a barrier waiting for
+    // every hardware slot would block the first slice indefinitely.
 	static bool initialized = false;
 	if (initialized)
 		return;
@@ -284,6 +288,7 @@ void name_tbb_thread_pool_threads_set_locale()
 #endif
     		}
         });
+#endif
 }
 
 }

@@ -1,0 +1,131 @@
+diff --git a/bridge/cs_bridge.cpp b/bridge/cs_bridge.cpp
+index bbfd9b7..504ff4c 100644
+--- a/bridge/cs_bridge.cpp
++++ b/bridge/cs_bridge.cpp
+@@ -1995,7 +1995,8 @@ void op_wipe_tower_footprint(const json& args, ToolOut& out)
+     if (!tower_local.empty()) fp_j = pts_json(tower_local.front());
+     bool has_mixed = false;
+     if (const auto* m = cfg.option<ConfigOptionBools>("filament_is_mixed")) has_mixed = has_any_mixed_filament(m->values);
+-    const bool printed = prime_tower_is_printed(cfg, int(ids.size()), std::max(1, args.value("objects", 1)), has_mixed);
++    const auto sequence = cfg.has("print_sequence") ? cfg.opt_enum<PrintSequence>("print_sequence") : PrintSequence::ByLayer;
++    const bool printed = prime_tower_is_printed(cfg, sequence, int(ids.size()), std::max(1, args.value("objects", 1)), has_mixed);
+     out.result = {{"printed", printed}, {"towerType", tower_type == WipeTowerType::Type1 ? "Type1" : "Type2"},
+                   {"width", w}, {"depth", d}, {"height", fp.height}, {"brim", brim}, {"coneMargin", cone}, {"rotation", rotation},
+                   {"filaments", ids}, {"outline", pts_json(outline)}, {"footprint", fp_j}, {"printableArea", bed_j},
+diff --git a/tests/cs-slice-test.mjs b/tests/cs-slice-test.mjs
+index 8678fde..ecfaf69 100644
+--- a/tests/cs-slice-test.mjs
++++ b/tests/cs-slice-test.mjs
+@@ -191,7 +191,7 @@ function checkGcode(label, res, { minLayers = 5, maxZ } = {}) {
+ const t0 = Date.now();
+ const mod = await instance();
+ const version = JSON.parse(mod.UTF8ToString(mod._cs_version()));
+-ok(version.engine === 'orca' && version.version === '2.5.0', `version ${JSON.stringify(version)}`);
++ok(version.engine === 'orca' && version.version === '2.5.4', `version ${JSON.stringify(version)}`);
+ const MT = typeof mod._cs_slice_start === 'function';
+ console.log(MT ? `multi-threaded build: ${mod._cs_thread_count()} threads${process.env.CS_SYNC === '1' ? ' (CS_SYNC: serial cs_slice)' : ''}` : 'single-threaded build');
+ 
+diff --git a/tests/cs-tool-test.mjs b/tests/cs-tool-test.mjs
+index 09f6d9e..5319996 100644
+--- a/tests/cs-tool-test.mjs
++++ b/tests/cs-tool-test.mjs
+@@ -137,6 +137,12 @@ ok(rv2.ok && rv2.result.resolvedBy === 'bridge' && rv2.result.print.outer_wall_s
+      `dual extruder: shared area x ${Math.min(...xs)}..${Math.max(...xs)}, (2,100) → (${D?.placement?.x?.toFixed?.(1)}, ${D?.placement?.y?.toFixed?.(1)}) ${wt.error ?? ''}`);
+   wt = tool('wipe_tower_footprint', { config: dual, filaments: [1, 2], maxHeight: 30, position: [230, 100] });
+   ok(wt.ok && wt.result.placement.fits && wt.result.placement.x + wt.result.width + wt.result.brim <= 240 + 1e-6, `dual extruder: (230,100) → x ${wt.result?.placement?.x?.toFixed?.(1)} (right edge ≤ 240)`);
++  for (const sequence of ['by layer', 'by object']) {
++    const tower = tool('wipe_tower_footprint', {
++      config: { ...base, print_sequence: sequence }, filaments: [1, 2], objects: 2, maxHeight: 30,
++    });
++    ok(tower.ok && tower.result.printed === (sequence === 'by layer'), `prime tower with two objects printed ${sequence}`);
++  }
+   const one = tool('wipe_tower_footprint', { config: base, filaments: [1], maxHeight: 30 });
+   ok(one.ok && !one.result.printed, `one filament: no tower printed (depth ${one.result?.depth})`);
+ }
+diff --git a/toolchain/build-deps.sh b/toolchain/build-deps.sh
+index 04ebe7c..1274f2a 100755
+--- a/toolchain/build-deps.sh
++++ b/toolchain/build-deps.sh
+@@ -39,10 +39,14 @@ mkdir -p "$PREFIX" "$SRC" "$DL" "$LOGS"
+ 
+ fetch() { # name url [sha256]
+   local out="$DL/$1"
+-  [[ -f "$out" ]] && return
+-  echo "⬇  $1"
+-  curl -L --fail --retry 3 --connect-timeout 20 -o "$out.partial" "$2"
+-  mv "$out.partial" "$out"
++  if [[ ! -f "$out" ]]; then
++    echo "⬇  $1"
++    curl -L --fail --retry 3 --connect-timeout 20 -o "$out.partial" "$2"
++    mv "$out.partial" "$out"
++  fi
++  local digest
++  digest=$(awk -v file="$1" '$2 == file { print $1 }' "$HERE/../../../deps.sha256")
++  echo "$digest  $out" | sha256sum --check -
+ }
+ 
+ unzip_to() { python3 -c "import zipfile,sys;zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$1" "$2"; }
+@@ -126,7 +130,7 @@ install_cgal() { # version subdir
+   fetch "CGAL-$ver.tar.xz" "https://github.com/CGAL/cgal/releases/download/v$ver/CGAL-$ver.tar.xz"
+   rm -rf "$SRC/CGAL-$ver"; tar xf "$DL/CGAL-$ver.tar.xz" -C "$SRC"
+   cmake -S "$SRC/CGAL-$ver" -B "$SRC/CGAL-$ver/build" -DCMAKE_INSTALL_PREFIX="$dest" \
+-    -DCGAL_HEADER_ONLY=ON -DWITH_CGAL_Qt5=OFF -DWITH_CGAL_ImageIO=OFF > /dev/null
++    -DCMAKE_INSTALL_LIBDIR=lib -DCGAL_HEADER_ONLY=ON -DWITH_CGAL_Qt5=OFF -DWITH_CGAL_ImageIO=OFF > /dev/null
+   cmake --install "$SRC/CGAL-$ver/build" > /dev/null
+   echo "cgal $ver: installed"
+ }
+@@ -389,10 +393,11 @@ build_qhull() {
+ 
+ build_expat() {
+   [[ -f "$PREFIX/lib/libexpat.a" ]] && { echo "expat: up to date"; return; }
+-  fetch "expat-R_2_6_4.zip" "https://github.com/libexpat/libexpat/archive/refs/tags/R_2_6_4.zip"
+-  rm -rf "$SRC/libexpat-R_2_6_4"; unzip_to "$DL/expat-R_2_6_4.zip" "$SRC"
+-  em_cmake_lib expat "$SRC/libexpat-R_2_6_4/expat" -DEXPAT_BUILD_TOOLS=OFF -DEXPAT_BUILD_EXAMPLES=OFF \
+-    -DEXPAT_BUILD_TESTS=OFF -DEXPAT_BUILD_DOCS=OFF -DEXPAT_BUILD_PKGCONFIG=OFF -DEXPAT_SHARED_LIBS=OFF
++  fetch "expat-2.10.0.tar.gz" "https://github.com/libexpat/libexpat/releases/download/R_2_10_0/expat-2.10.0.tar.gz"
++  tar xf "$DL/expat-2.10.0.tar.gz" -C "$SRC"
++  em_cmake_lib expat "$SRC/expat-2.10.0" -DEXPAT_BUILD_TOOLS=OFF -DEXPAT_BUILD_EXAMPLES=OFF \
++    -DEXPAT_BUILD_TESTS=OFF -DEXPAT_BUILD_DOCS=OFF -DEXPAT_BUILD_PKGCONFIG=OFF -DEXPAT_SHARED_LIBS=OFF \
++    -DEXPAT_BUILD_FUZZERS=OFF -DEXPAT_DTD=ON -DEXPAT_GE=ON -DEXPAT_ENABLE_INSTALL=ON
+ }
+ 
+ # heatshrink has no build system; use the CMakeLists PrusaSlicer/preFlight ship for it.
+@@ -458,7 +463,7 @@ case "$what" in
+   boost) build_boost ;;
+   gmp)   build_gmp ;;
+   mpfr)  build_gmp; build_mpfr ;;
+-  cgal)  install_cgal 6.2.1; install_cgal 6.1 ;;
++  cgal)  install_cgal 6.2.1 ;;
+   slvs)  build_slvs ;;
+   occt-headers) install_occt_headers ;;
+   occt) build_occt ;;          # CAD module only; not part of `all` (≈1–2 h)
+diff --git a/wasm/CMakeLists.txt b/wasm/CMakeLists.txt
+index 0730b65..b7c5382 100644
+--- a/wasm/CMakeLists.txt
++++ b/wasm/CMakeLists.txt
+@@ -316,3 +316,10 @@ option(ORCA_WASM_CAD "Also configure the cad target (Design-tab B-rep kernel, ne
+ if(ORCA_WASM_CAD)
+   include(${CMAKE_CURRENT_LIST_DIR}/cad.cmake)
+ endif()
++
++# Use OrcaSlicer's precompiled header for the shared C++ code. The CGAL
++# translation unit has different floating-point flags.
++target_precompile_headers(libslic3r PRIVATE
++  "$<$<COMPILE_LANGUAGE:CXX>:${ORCA_LIBSLIC3R}/pchheader.hpp>")
++set_source_files_properties(${ORCA_LIBSLIC3R}/Geometry/VoronoiUtilsCgal.cpp
++  DIRECTORY ${ORCA_LIBSLIC3R} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+diff --git a/wasm/cmake/FindEXPAT.cmake b/wasm/cmake/FindEXPAT.cmake
+index 18d6944..526755d 100644
+--- a/wasm/cmake/FindEXPAT.cmake
++++ b/wasm/cmake/FindEXPAT.cmake
+@@ -1,7 +1,4 @@
+-# Use orca's bundled deps_src/expat (real library, built with the engine's
+-# flags by deps_src/CMakeLists.txt as target `expat`). Report it as found so
+-# the root CMakeLists doesn't define a second `expat` target.
++# Orca 2.5.4 moved Expat out of deps_src. Use only our cross-compiled prefix.
++find_path(EXPAT_INCLUDE_DIRS expat.h PATHS "${WASM_DEPS_PREFIX}/include" NO_DEFAULT_PATH REQUIRED)
++find_library(EXPAT_LIBRARIES expat PATHS "${WASM_DEPS_PREFIX}/lib" NO_DEFAULT_PATH REQUIRED)
+ set(EXPAT_FOUND TRUE)
+-set(EXPAT_INCLUDE_DIRS "${CMAKE_CURRENT_LIST_DIR}/../../orca/deps_src/expat")
+-set(EXPAT_INCLUDE_DIR "${EXPAT_INCLUDE_DIRS}")
+-set(EXPAT_LIBRARIES expat)

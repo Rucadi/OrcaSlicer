@@ -17,6 +17,12 @@ cmake --build build --config Release --target all --
 cmake --build . --config Release --target ALL_BUILD -- -m
 ```
 
+The standalone browser build uses Emscripten and the local C++ sources. Run
+`nix-shell web/shell.nix --run ./web/build.sh`, then `python3 web/serve.py`.
+See [web/README.md](web/README.md) for the browser smoke test and engine tests.
+Keep changes to the pinned browser dependencies in `web/engine.patch` and
+`web/ui.patch`. The directories `web/.build` and `web/dist` are generated.
+
 ## Testing
 
 Catch2 framework. Tests in `tests/`; see [tests/AGENTS.md](tests/AGENTS.md) for where a new test belongs and the conventions to follow.
